@@ -15,6 +15,7 @@
 | `曝光疲劳与 IPS 去偏` | 对异构召回分执行 Z-Score 归一化、位置逆倾向纠偏与重玩衰减 | `src/escape_room_rank/repeat_play_penalizer/contracts.py` `src/escape_room_rank/repeat_play_penalizer/fatigue_debiase.py` `src/escape_room_rank/repeat_play_penalizer/service.py` | `tests/test_repeat_play_penalizer.py` |
 | `策略版本与失效传播` | 在 SQLite WAL 维护版本与哈希，乐观锁发布或回滚并触发下游缓存失效 | `src/escape_room_rank/escape_rank_registry/contracts.py` `src/escape_room_rank/escape_rank_registry/rank_wal.py` `src/escape_room_rank/escape_rank_registry/service.py` | `tests/test_escape_rank_registry.py` |
 | `重排轨迹与消融审计` | 持久化每次终排单轨迹、理由码分布与原序对比消融增量 | `src/escape_room_rank/escape_rerank_trace/contracts.py` `src/escape_room_rank/escape_rerank_trace/rerank_vault.py` `src/escape_room_rank/escape_rerank_trace/service.py` | `tests/test_escape_rerank_trace.py` |
+| `急拼锁座与退票对账` | 急拼入口事务锁座与半开窗停推、幂等超时重试、门店部分回传对账、并发席位守恒与退票后晚到人数冻结 | `src/escape_room_rank/urgent_seat_lock/contracts.py` `src/escape_room_rank/urgent_seat_lock/seat_guard.py` `src/escape_room_rank/urgent_seat_lock/seat_ledger.py` `src/escape_room_rank/urgent_seat_lock/service.py` | `tests/test_urgent_seat_lock.py` `tests/test_urgent_seat_lock_http.py` |
 
 ## 关键工程约束与不变量
 
@@ -28,3 +29,7 @@
 | INV-06 | 多门店周末场次配额舍入漂移：使用 `Decimal` 精度 Hamilton 最大余额法守恒分配 | `src/escape_room_rank/gm_slot_quota/gm_allocator.py:13` | `tests/test_gm_slot_quota.py::TestGmSlotQuota::test_hamilton_largest_remainder_conservation` |
 | INV-07 | 异构召回分直接相加与首屏位置偏置：各路独立 Z-Score 归一化并结合 IPS 逆倾向加权纠偏 | `src/escape_room_rank/repeat_play_penalizer/fatigue_debiase.py:61` | `tests/test_repeat_play_penalizer.py::TestRepeatPlayPenalizer::test_ips_debiasing_and_scale_invariant_fusion` |
 | INV-08 | 更新题材窗口或提权参数后复用旧缓存：发布版号生成 `(edition_id, config_hash)` 并同步清空下游缓存 | `src/escape_room_rank/escape_rank_registry/rank_wal.py:182` | `tests/test_escape_rank_registry.py::TestEscapeRankRegistry::test_policy_edition_hash_invalidates_caches` |
+| INV-09 | 两队并发抢最后席位：单条 `BEGIN IMMEDIATE` 事务内重读台账余座，败者收 `SESSION_FULL`，锁座总数不超 `max_party` | `src/escape_room_rank/urgent_seat_lock/seat_ledger.py` | `tests/test_urgent_seat_lock.py::TestUrgentSeatLock::test_two_teams_racing_last_seats_never_exceed_capacity` |
+| INV-10 | 锁座超时重试重复占座：`request_id` 主键幂等，重试回原结果（`duplicate=true`）且支持按键回查 | `src/escape_room_rank/urgent_seat_lock/seat_ledger.py` | `tests/test_urgent_seat_lock.py::TestUrgentSeatLock::test_timeout_retry_returns_original_result_without_double_occupy` |
+| INV-11 | 门店部分回传/人数未同步放出兑不了的座位：未回传订单保持 `PENDING` 占座、未同步场次 `STORE_SYNC_UNKNOWN` 拒推 | `src/escape_room_rank/urgent_seat_lock/seat_guard.py` | `tests/test_urgent_seat_lock.py::TestUrgentSeatLock::test_unsynced_headcount_session_is_not_recommended` |
+| INV-12 | 退票后晚到人数回写余座/缺一成团判定：退票即钉住人数快照，迟到写入落 `STALE_HEADCOUNT_IGNORED` 审计事件 | `src/escape_room_rank/urgent_seat_lock/seat_ledger.py` | `tests/test_urgent_seat_lock.py::TestUrgentSeatLock::test_confirmed_refund_releases_seats_then_freezes_late_headcount` |

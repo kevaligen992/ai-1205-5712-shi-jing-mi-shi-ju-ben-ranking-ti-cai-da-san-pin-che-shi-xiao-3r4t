@@ -16,6 +16,13 @@ from escape_room_rank.escape_rank_registry import PolicyPatchRequest
 from escape_room_rank.gm_slot_quota import BranchDemand, SessionQuotaCandidate
 from escape_room_rank.repeat_play_penalizer import ChannelSignalCandidate
 from escape_room_rank.theme_sliding_spread import ThemeCandidate
+from escape_room_rank.urgent_seat_lock import (
+    SeatLockRequest,
+    SeatSessionCapacity,
+    StoreCallbackItem,
+    StoreCallbackReport,
+    UrgentSeatLockService,
+)
 
 from .pipeline import EscapeRankPipeline, parse_candidate_list, parse_player_profile
 
@@ -32,6 +39,12 @@ ROUTE_INDEX: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/escape/policy/publish", "summary": "M6 publish policy & invalidate caches"},
     {"method": "POST", "path": "/api/v1/escape/policy/rollback", "summary": "M6 rollback policy edition"},
     {"method": "GET", "path": "/api/v1/escape/traces", "summary": "M7 rerank trace & ablation summary"},
+    {"method": "POST", "path": "/api/v1/escape/seat-sessions", "summary": "M8 register authoritative session capacity/headcount"},
+    {"method": "POST", "path": "/api/v1/escape/seat-locks", "summary": "M8 urgent carpool idempotent seat locking"},
+    {"method": "GET", "path": "/api/v1/escape/seat-locks", "summary": "M8 re-query original lock result after timeout"},
+    {"method": "POST", "path": "/api/v1/escape/seat-store-callbacks", "summary": "M8 partial store lock/refund callback reconciliation"},
+    {"method": "POST", "path": "/api/v1/escape/seat-refunds", "summary": "M8 confirm refund and freeze late headcount"},
+    {"method": "POST", "path": "/api/v1/escape/seat-availability", "summary": "M8 weekend bookable sessions & reject reasons"},
 )
 
 
@@ -40,6 +53,8 @@ class EscapeRankRouter:
 
     def __init__(self, db_path: str | Path | None = None, policy_path: str | Path | None = None) -> None:
         self.pipeline = EscapeRankPipeline(db_path=db_path, policy_path=policy_path)
+        # Shares the same SQLite WAL file so seat locks survive alongside policy/trace state.
+        self.seat_locks = UrgentSeatLockService(db_path=db_path)
 
     def dispatch(self, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         clean_method = method.upper()
@@ -191,6 +206,88 @@ class EscapeRankRouter:
                 target = str(body["target_edition_id"])
                 ts = int(body.get("timestamp", 1733400600))
                 return HTTPStatus.OK, self.pipeline.rollback_policy(target, timestamp=ts)
+
+            if clean_method == "POST" and clean_path == "/api/v1/escape/seat-sessions":
+                capacity = SeatSessionCapacity(
+                    session_id=str(body["session_id"]),
+                    max_party=int(body["max_party"]),
+                    min_party=int(body["min_party"]),
+                    confirmed_players=int(body["confirmed_players"]),
+                    kickoff_ts=int(body.get("kickoff_ts", 0)),
+                )
+                self.seat_locks.register_session(
+                    capacity,
+                    now_ts=int(body.get("now_ts", 1733400000)),
+                    headcount_synced=bool(body.get("headcount_synced", True)),
+                )
+                return HTTPStatus.OK, {"status": "registered", "session": capacity.to_dict()}
+
+            if clean_method == "POST" and clean_path == "/api/v1/escape/seat-locks":
+                request = SeatLockRequest(
+                    request_id=str(body["request_id"]),
+                    session_id=str(body["session_id"]),
+                    team_id=str(body["team_id"]),
+                    party_size=int(body["party_size"]),
+                    query_ts=int(body["query_ts"]),
+                    expected_max_party=body.get("expected_max_party"),
+                )
+                result = self.seat_locks.urgent_lock(
+                    request,
+                    now_ts=int(body.get("now_ts", body["query_ts"])),
+                    enforce_kickoff=bool(body.get("enforce_kickoff", True)),
+                )
+                return HTTPStatus.OK, result.to_dict()
+
+            if clean_method == "GET" and clean_path == "/api/v1/escape/seat-locks":
+                from urllib.parse import parse_qs
+
+                query = parse_qs(path.split("?", 1)[1]) if "?" in path else {}
+                request_id = str(body.get("request_id") or query.get("request_id", [""])[0])
+                result = self.seat_locks.fetch_lock(request_id)
+                if result is None:
+                    return HTTPStatus.NOT_FOUND, {
+                        "error": "LOCK_NOT_FOUND",
+                        "request_id": request_id,
+                    }
+                return HTTPStatus.OK, result.to_dict()
+
+            if clean_method == "POST" and clean_path == "/api/v1/escape/seat-store-callbacks":
+                items = [
+                    StoreCallbackItem(
+                        request_id=str(i["request_id"]),
+                        result=str(i["result"]),
+                        seats=int(i.get("seats", 0)),
+                        note=str(i.get("note", "")),
+                    )
+                    for i in body.get("items", [])
+                ]
+                kind = str(body.get("callback_kind", "LOCK"))
+                report = StoreCallbackReport(
+                    report_id=str(body["report_id"]),
+                    items=tuple(items),
+                    reported_at=int(body.get("reported_at", 1733400300)),
+                )
+                if kind == "REFUND" and len(items) == 1:
+                    out = self.seat_locks.ingest_refund_callback(
+                        items[0], now_ts=report.reported_at
+                    )
+                    return HTTPStatus.OK, out.to_dict()
+                receipt = self.seat_locks.ingest_store_report(report)
+                return HTTPStatus.OK, receipt
+
+            if clean_method == "POST" and clean_path == "/api/v1/escape/seat-refunds":
+                out = self.seat_locks.confirm_refund(
+                    str(body["request_id"]),
+                    now_ts=int(body.get("now_ts", 1733400600)),
+                )
+                return HTTPStatus.OK, out.to_dict()
+
+            if clean_method == "POST" and clean_path == "/api/v1/escape/seat-availability":
+                session_ids = [str(s) for s in body.get("session_ids", [])]
+                party_size = int(body.get("party_size", 1))
+                return HTTPStatus.OK, self.seat_locks.weekend_availability(
+                    session_ids, party_size=party_size
+                )
 
             return HTTPStatus.NOT_FOUND, {"error": "NOT_FOUND", "path": clean_path}
         except KeyError as exc:

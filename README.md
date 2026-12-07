@@ -2,7 +2,7 @@
 
 # escape_room_rank — 实景密室剧本精排与题材打散拼车时效重排系统
 
-纯 Python 3.11 标准库实现的周末实景密室候选场次精排、拼车缺一提权、题材滑动窗口打散、门店/GM 配额守恒与策略版本热更新服务。
+纯 Python 3.11 标准库实现的周末实景密室候选场次精排、拼车缺一提权、题材滑动窗口打散、门店/GM 配额守恒、策略版本热更新，以及急拼入口事务化锁座/退票对账服务。
 
 ## 目录结构
 
@@ -15,6 +15,7 @@
 - `src/escape_room_rank/repeat_play_penalizer/`：Z-Score 多路校准、IPS 位置去偏与曝光疲劳衰减
 - `src/escape_room_rank/escape_rank_registry/`：SQLite WAL 版本注册表、乐观锁发布/回滚与下游缓存失效
 - `src/escape_room_rank/escape_rerank_trace/`：重排轨迹审计、反事实消融增量统计与快照导出
+- `src/escape_room_rank/urgent_seat_lock/`：急拼锁座台账（事务化容量守恒、幂等超时重试、门店部分回传对账、退票后晚到人数冻结）
 - `src/escape_room_rank/pipeline.py`、`cli.py`、`server.py`：端到端管线、命令行与标准库 HTTP API
 - `sample_data/`：常规周末场次、退化异常场次与策略发布回滚样例
 
@@ -50,3 +51,9 @@ docker compose up --build
 - `POST /api/v1/escape/policy/publish`：发布新策略版本并自动失效下游模块缓存
 - `POST /api/v1/escape/policy/rollback`：回滚至历史策略版本
 - `GET /api/v1/escape/traces`：查看审计轨迹与消融对比摘要
+- `POST /api/v1/escape/seat-sessions`：登记场次权威容量与人数（支持标记人数未同步）
+- `POST /api/v1/escape/seat-locks`：急拼入口幂等锁座，并发争座不超场次上限
+- `GET /api/v1/escape/seat-locks?request_id=...`：超时后回查原锁座结果
+- `POST /api/v1/escape/seat-store-callbacks`：摄入门店部分锁座/退票回传并对账
+- `POST /api/v1/escape/seat-refunds`：确认退票、释放席位并冻结晚到人数
+- `POST /api/v1/escape/seat-availability`：按实际余座返回可约场次与拒绝原因

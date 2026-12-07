@@ -14,9 +14,11 @@ escape_rank_registry  (版本注册与 SQLite WAL)
                  ──► theme_sliding_spread   (五题材滑动窗口 MMR / 安全 NDCG 与 ILD)
                  ──► gm_slot_quota          (Decimal Hamilton 最大余额分配 / GM 冲突过滤)
                  ──► escape_rerank_trace    (SQLite WAL 轨迹落盘 / 反事实消融对比)
+
+urgent_seat_lock  (急拼锁座 / 幂等重试 / 部分门店回传对账 / 退票冻结，独立 SQLite WAL 台账)
 ```
 
-各领域子包之间无环且禁止穿透导入私有实现，所有编排均通过各子包 `__init__.py`、`contracts.py` 与 `service.py` 公开接口完成。
+各领域子包之间无环且禁止穿透导入私有实现，所有编排均通过各子包 `__init__.py`、`contracts.py` 与 `service.py` 公开接口完成。`urgent_seat_lock` 不依赖精排 DAG 中的任何模块，仅复用 `core` 的 SQLite WAL、错误码与哈希原语，可被急拼入口与周末精排接口独立调用。
 
 ## 2. 核心数学定义与数值容限
 
@@ -61,3 +63,37 @@ escape_rank_registry  (版本注册与 SQLite WAL)
 | `EMPTY_CANDIDATES` | 候选池为空，安全返回零指标 | M3 `theme_sliding_spread` |
 | `ZERO_RELEVANCE_SET` | 候选池相关度全为零，避免 `IDCG=0` 除零 | M3 `theme_sliding_spread` |
 | `STALE_POLICY_REJECTED` | 乐观锁版本号过期，拒绝写入 | M6 `escape_rank_registry` |
+
+## 5. 急拼锁座与对账契约（M8 `urgent_seat_lock`）
+
+### 5.1 状态机与席位口径
+
+锁座订单状态：`PENDING`（已写台账、待门店确认，仍占座）→ `HELD`（门店 `LOCK_CONFIRMED`，确认占座）；门店 `LOCK_REJECTED` 转 `REJECTED` 并释放预留；`HELD` 经退票确认转 `REFUNDED`。`EXPIRED` 保留给超时关单场景。
+
+两套席位口径必须区分，回答两个不同问题：
+
+- `remaining_seats = max(0, max_party - confirmed_players - HELD_seats)`：周末精排接口对外返回的**真实余座**，只扣已确认的 `HELD`。
+- 可约判定额外预留 `PENDING` 席位：`effective_available = max(0, max_party - confirmed_players - HELD_seats - PENDING_seats)`。在途锁座未被门店显式拒绝前，其席位不得再推荐给其他队伍，避免给出兑不了的座位。
+
+### 5.2 不变式
+
+1. **容量上限不变式（并发争座）**：所有写操作在单个 `BEGIN IMMEDIATE` 事务内重读台账后提交，SQLite 写锁串行化并发队伍。任意时刻 `HELD_seats + PENDING_seats <= max_party - confirmed_players`，第二个抢到最后席位的提交者收到 `SESSION_FULL`，绝不超售。
+2. **幂等重试不变式（超时不重复占座）**：`request_id` 为主键。同键重试不插入第二条订单，返回原结果且 `duplicate=true`，原结果可通过 `GET seat-locks` 随时查到；同键但载荷不一致返回 `DUPLICATE_REQUEST_MISMATCH`。
+3. **半开急拼窗不变式（停推）**：`query_ts >= kickoff_ts` 时急拼锁座关闭并返回 `OUTSIDE_WINDOW`，与 M2 的 `[open_ts, kickoff_ts)` 边界一致。
+4. **部分回传对账不变式**：门店一次只回传部分订单结果时，未出现在报文中的订单维持原状态（`PENDING` 继续占座）；同一 `report_id` 重复投递去重。系统（而非门店报文）据此决定场次是否仍可推荐。
+5. **人数未同步拒推不变式**：`headcount_synced=false` 的场次一律不可推荐，返回 `STORE_SYNC_UNKNOWN`，即使台账显示有余座。
+6. **退票冻结不变式（晚到人数不可回写）**：退票确认后场次置 `refund_frozen=1` 并钉住 `confirmed_players`；此后迟到的人数快照只允许修正容量上下限，不得改回余座 `remaining_seats` 与缺一成团判定 `seats_needed_to_form = max(0, min_party - frozen_players)`，被丢弃的迟到写入落 `STALE_HEADCOUNT_IGNORED` 事件。
+
+### 5.3 M8 原因码
+
+| 原因码 | 含义 |
+|---|---|
+| `AVAILABLE` | 余座充足且人数已同步，可推荐/可锁座 |
+| `SESSION_FULL` | 真实余座为零（满场或已确认锁座占满） |
+| `PARTY_TOO_LARGE` | 队伍人数超过场次物理剩余席位 |
+| `STORE_SYNC_UNKNOWN` | 人数未同步，或席位仅被在途 `PENDING` 订单预留，暂不可推荐 |
+| `OUTSIDE_WINDOW` | 到达 `kickoff_ts`，半开急拼窗关闭 |
+| `REFUND_FROZEN` | 退票后冻结窗口内的判定，余座/缺口锚定退票时刻快照 |
+| `LOCK_STATE_CONFLICT` | 订单当前状态不允许该操作（如未 `HELD` 先退票、退票被门店拒绝） |
+| `DUPLICATE_REQUEST_MISMATCH` | 幂等键重试但载荷与原订单不一致 |
+| `LOCK_NOT_FOUND` / `SESSION_NOT_FOUND` | 订单或场次不存在 |
